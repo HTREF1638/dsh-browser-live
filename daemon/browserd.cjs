@@ -473,7 +473,7 @@ async function nav(url) {
   await state.cdp.send('Page.navigate', { url: target });
   const loaded = await loadedP;
   state.loading = false;
-  await sleep(loaded ? 120 : 800);
+  await sleep(loaded ? 300 : 900);
   await refreshMeta();
   return state.url;
 }
@@ -529,8 +529,20 @@ async function pageText(limit = 8000) {
 }
 
 async function shotFull() {
+  // 刚发生的滚动/点击可能还没完成合成，直接截会拿到一张白帧
+  await sleep(160);
   const r = await state.cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 85, captureBeyondViewport: false });
   return Buffer.from(r.data, 'base64');
+}
+
+/** 取一帧“足够新”的画面：帧太旧就等片头更新，避免返回滚动前/白屏的旧帧 */
+async function freshFrame(maxWaitMs = 500) {
+  const started = Date.now();
+  while (Date.now() - started < maxWaitMs) {
+    if (state.frame && Date.now() - state.frameAt < 250) return state.frame;
+    await sleep(60);
+  }
+  return state.frame;
 }
 
 /* ---------------------------------------------------------- watchdog */
@@ -607,7 +619,7 @@ async function handleCmd(body) {
     case 'resize': await applyViewport(Number(body.w), Number(body.h), Number(body.dpr || state.dpr)); return { vw: state.vw, vh: state.vh };
     case 'wait': await sleep(Number(body.ms || 500)); return { ok: true };
     case 'shot': {
-      const buf = body.full === false ? state.frame : await shotFull();
+      const buf = body.full === false ? await freshFrame() : await shotFull();
       if (body.out) {
         // 原来 body.out 直接进 writeFileSync，等于给调用方一个任意路径写入原语
         const dir = path.resolve(CFG.shotDir);
