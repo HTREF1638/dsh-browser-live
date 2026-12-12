@@ -21,23 +21,44 @@
 
 const http = require('node:http');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const PORT = Number(process.env.BROWSERD_PORT || 41777);
 const HOST = '127.0.0.1';
+
+/** /api/* 需要 token：环境变量优先，其次读宿主侧 0600 的 token 文件 */
+function readToken() {
+  const env = (process.env.BROWSERD_TOKEN || '').trim();
+  if (env) return env;
+  for (const f of [process.env.BROWSERD_TOKEN_FILE, '/root/browser-live/token', path.join(os.tmpdir(), 'browserd.token')]) {
+    if (!f) continue;
+    try {
+      const t = fs.readFileSync(f, 'utf8').trim();
+      if (t) return t;
+    } catch { /* next */ }
+  }
+  return '';
+}
+const TOKEN = readToken();
 
 function call(payload, timeoutMs = 60000) {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify(payload);
     const req = http.request(
       { host: HOST, port: PORT, path: '/api/cmd', method: 'POST',
-        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } },
+        headers: {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(body),
+          ...(TOKEN ? { authorization: `Bearer ${TOKEN}` } : {}),
+        } },
       (res) => {
         const parts = [];
         res.on('data', (d) => parts.push(d));
         res.on('end', () => {
           const text = Buffer.concat(parts).toString('utf8');
           let obj; try { obj = JSON.parse(text); } catch { return reject(new Error(`服务返回非 JSON: ${text.slice(0, 200)}`)); }
+          if (res.statusCode === 403) return reject(new Error('鉴权失败：读不到 token（/root/browser-live/token）或 token 不匹配'));
           if (!obj.ok) return reject(new Error(obj.error || '指令失败'));
           resolve(obj);
         });

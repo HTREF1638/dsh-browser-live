@@ -92,6 +92,8 @@
   const dot = $('dot'), dot2 = $('dot2');
   const bootEl = $('boot');
 
+  // 由 browserd 在返回本页时注入：仅本页面持有，跨域读不到，因此任意网页无法直连 WS
+  const VIEW_SECRET = '__BROWSERD_VIEW_SECRET__';
   let ws = null, connected = false, meta = { vw: 412, vh: 860, url: 'about:blank', title: '' };
   let pendingBitmap = null, drawing = false;
 
@@ -130,7 +132,7 @@
   /* ---------------- socket ---------------- */
   function connect() {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    ws = new WebSocket(`${proto}://${location.host}/ws`);
+    ws = new WebSocket(`${proto}://${location.host}/ws?t=${encodeURIComponent(VIEW_SECRET)}`);
     ws.binaryType = 'blob';
     ws.onopen = () => {
       setConnected(true);

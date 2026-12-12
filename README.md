@@ -47,7 +47,7 @@ Agent: URL 变化，browser_wait_human 立即返回 → 继续执行后续步骤
 | `lib/index.js` | 宿主半侧：自启 daemon + 挂载 MCP stdio 客户端 |
 | `lib/server.cjs` | MCP 服务端：`browser_*` 工具 → daemon HTTP API |
 | `lib/client.js` | 浏览器半侧：左侧竖标签 + 抽屉 iframe（手写 bundle，无构建） |
-| `daemon/browserd.cjs` | 共享 Chromium + 实时视图服务（零第三方依赖，只用 `ws`） |
+| `daemon/browserd.cjs` | 共享 Chromium + 实时视图服务（除 `ws` 外无第三方依赖） |
 | `daemon/live.html` | 面板页面：工具栏 / 画布 / 键盘 / 拖拽滚动 |
 | `daemon/bctl.cjs` | 命令行遥控器（Agent 侧备用通道） |
 | `daemon/start.sh` `daemon/keeper.sh` | 启动与自愈守护 |
@@ -140,6 +140,39 @@ node daemon/bctl.cjs shot out.jpg
 | `BROWSERD_HOME` | `https://cn.bing.com` | 启动首页 |
 | `BROWSERD_LAUNCHER` | 包内 `daemon/start.sh` | daemon 启动脚本路径 |
 | `BROWSERD_QUALITY` | `72` | JPEG 帧质量 |
+| `BROWSERD_TOKEN` | 自动生成 | API 令牌；不设则生成并写入 `BROWSERD_TOKEN_FILE` |
+| `BROWSERD_TOKEN_FILE` | `/root/browser-live/token` | 令牌文件（0600，仅容器内可读） |
+| `BROWSERD_ALLOW_EVAL` | `0` | 是否允许 `eval` 指令（本仓 `start.sh` 默认置 1） |
+| `BROWSERD_ALLOW_FILE` | `0` | 是否允许 `file://` 导航 |
+| `BROWSERD_ALLOW_ORIGINS` | 空 | 额外允许的 Origin（逗号分隔），不要写 `*` |
+| `BROWSERD_SHOTS` | `$TMPDIR/browserd-shots` | 截图落盘目录（`browser_look` 用，自动保留最近 50 张） |
+
+## 安全模型
+
+`127.0.0.1` 在 Android 上由全设备共享，不是每个 App 一个网络命名空间。因此本插件按「本机也不默认信任」设计：
+
+| 面 | 措施 |
+|---|---|
+| `POST /api/cmd`（`eval` / `goto` / `shot` …） | 必须带 `authorization: Bearer <token>`；token 由 daemon 生成并落到 0600 文件，容器外的进程读不到 |
+| `GET /api/*`（`state` / `shot.jpg`） | 同上，未认证一律 403 |
+| `GET /health` | 只返回 `{"ok":true}`，不泄漏当前 URL / 标题 |
+| `/ws`（实时画面 + 输入注入） | 需要面板凭证 `?t=<view secret>`；该 secret 由 daemon 在返回面板 HTML 时注入，跨域页面读不到正文，因此**任意网页无法直连** |
+| 面板 HTML | 附带 `CSP: default-src 'self'`、`X-Content-Type-Options: nosniff` |
+| Chromium CDP | `--remote-allow-origins=http://127.0.0.1:<port>`（不再用 `*`） |
+| 导航协议 | 只允许 `http` / `https` / `about`；`file://` 需显式 `BROWSERD_ALLOW_FILE=1` |
+| 截图落盘 | 只能写进 `BROWSERD_SHOTS` 目录，越界路径一律拒绝 |
+| `eval` | 默认**关闭**，需要时显式 `BROWSERD_ALLOW_EVAL=1` |
+
+**仍然存在的边界**（写清楚，不假装解决）：同机其它 Android App 仍然可以 `GET /` 拿到面板 HTML 里的 view secret，从而连上 `/ws` 观察画面、注入输入 —— 在只监听 localhost 的前提下，浏览器可达的东西本机其它进程也够得着。要更硬的隔离，需要把面板改为经 DSH 宿主代理（token 不下发到页面），或改用 Unix domain socket + 原生客户端。
+
+## 回归测试
+
+```bash
+bash tests/smoke.sh          # 12 条，纯 HTTP 层，不需要 Chromium
+```
+
+覆盖：`/health` 不泄漏、`/api/*` 无凭证 403、伪造 Origin 403、同源无 token 403、
+`javascript:` / `file://` 协议拒绝、`shot` 越界拒绝、面板 secret 注入、WS 无凭证拒绝 / 带 secret 101。
 
 ## 健壮性
 
@@ -154,6 +187,8 @@ node daemon/bctl.cjs shot out.jpg
 - 单标签页（新窗口请求会在当前页打开）
 - 有些站点（画廊、canvas 应用）在窄视口下需要配合 `1.5×/2×` 缩放
 - 精简环境（无系统 fontconfig）需要自备字体，否则 Chromium 会 `SkFontMgr_FontConfigInterface` abort
+- Chromium 以 `--no-sandbox` 运行（root/容器内的必要妥协）；被访问页面本身仍是任意来源，请当作不可信内容对待
+- 依赖 `window.open` 的 OAuth popup 登录目前不可用：新窗口请求会被改成当前页导航
 
 ## License
 

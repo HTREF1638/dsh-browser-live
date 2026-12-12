@@ -14,6 +14,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const os = require('node:os');
+const crypto = require('node:crypto');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
@@ -46,9 +47,74 @@ const CFG = {
   dpr: Number(process.env.BROWSERD_DPR || 2),
   quality: Number(process.env.BROWSERD_QUALITY || 72),
   pidFile: '/root/browser-live/browserd.pid',
+  shotDir: process.env.BROWSERD_SHOTS || path.join(os.tmpdir(), 'browserd-shots'),
+  tokenFile: process.env.BROWSERD_TOKEN_FILE || '/root/browser-live/token',
+  allowFile: process.env.BROWSERD_ALLOW_FILE === '1',
+  allowEval: process.env.BROWSERD_ALLOW_EVAL === '1',
+  allowOrigins: (process.env.BROWSERD_ALLOW_ORIGINS || '').split(',').map((v) => v.trim()).filter(Boolean),
 };
 
 const LOG = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+
+/* ---------------------------------------------------------------- 鉴权 */
+/* 127.0.0.1 在 Android 上是全设备共享的：任何本机进程都能打这个端口。
+   因此 /api/* 一律要 token（token 落在宿主侧 0600 文件里，容器外读不到）；
+   面板页面则用「打开时注入的一次性 view secret」连 WebSocket，
+   使任意网页无法凭 Origin 直连 WS（跨域读不到页面正文里的 secret）。 */
+let API_TOKEN = (process.env.BROWSERD_TOKEN || '').trim();
+const VIEW_SECRET = crypto.randomBytes(18).toString('base64url');
+
+function ensureToken() {
+  if (API_TOKEN) return API_TOKEN;
+  try {
+    if (fs.existsSync(CFG.tokenFile)) {
+      const t = fs.readFileSync(CFG.tokenFile, 'utf8').trim();
+      if (t) { API_TOKEN = t; return API_TOKEN; }
+    }
+  } catch { /* ignore */ }
+  API_TOKEN = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.mkdirSync(path.dirname(CFG.tokenFile), { recursive: true });
+    fs.writeFileSync(CFG.tokenFile, API_TOKEN, { mode: 0o600 });
+    fs.chmodSync(CFG.tokenFile, 0o600);
+  } catch (e) {
+    LOG('token 落盘失败（仅内存生效）:', e.message);
+  }
+  return API_TOKEN;
+}
+
+const timingEq = (a, b) => {
+  const ab = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
+  return ab.length === bb.length && ab.length > 0 && crypto.timingSafeEqual(ab, bb);
+};
+
+const selfOrigins = () => [
+  `http://127.0.0.1:${CFG.port}`, `http://localhost:${CFG.port}`,
+  `https://127.0.0.1:${CFG.port}`, `https://localhost:${CFG.port}`,
+].concat(CFG.allowOrigins);
+
+/** 无 Origin = 本机非浏览器客户端（CLI / node / MCP 子进程） */
+function originOk(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  return selfOrigins().includes(origin);
+}
+
+function apiAuthed(req, url) {
+  if (!API_TOKEN) return false;
+  const raw = String(req.headers.authorization || '');
+  const bearer = raw.startsWith('Bearer ') ? raw.slice(7).trim() : '';
+  const supplied = bearer || String(req.headers['x-browserd-token'] || '') || String(url.searchParams.get('token') || '');
+  return supplied.length > 0 && timingEq(supplied, API_TOKEN);
+}
+
+function viewAuthed(url) {
+  const t = String(url.searchParams.get('t') || '');
+  if (!t) return false;
+  if (API_TOKEN && timingEq(t, API_TOKEN)) return true;
+  return timingEq(t, VIEW_SECRET);
+}
 
 /* ------------------------------------------------------------------- CDP */
 class CDP {
@@ -140,6 +206,7 @@ const state = {
   title: '',
   loading: false,
   lastError: null,
+  lastDialog: null,
   lastUrl: null,
   startedAt: Date.now(),
 };
@@ -197,7 +264,7 @@ async function launchChrome() {
     '--disable-renderer-backgrounding',
     '--disable-features=Translate,MediaRouter,OptimizationHints',
     `--remote-debugging-port=${CFG.cdpPort}`,
-    '--remote-allow-origins=*',
+    `--remote-allow-origins=http://127.0.0.1:${CFG.port}`,
     `--user-data-dir=${CFG.profile}`,
     `--window-size=${CFG.vw},${CFG.vh}`,
     '--lang=zh-CN',
@@ -278,6 +345,7 @@ async function attach() {
     if (p && p.url) { LOG('window.open → 当前页打开', p.url); nav(p.url).catch(() => {}); }
   });
   cdp.on('Page.javascriptDialogOpening', (p) => {
+    state.lastDialog = { type: p.type, message: String(p.message || '').slice(0, 300), at: Date.now() };
     LOG('dialog:', p.type, p.message);
     cdp.send('Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
   });
@@ -383,17 +451,27 @@ async function typeText(text) {
   await state.cdp.send('Input.insertText', { text });
 }
 
+const ALLOWED_SCHEMES = new Set(['http', 'https', 'about']);
+
 async function nav(url) {
   let target = String(url || '').trim();
   if (!target) throw new Error('空 URL');
   if (!/^[a-z][a-z0-9+.-]*:/i.test(target)) {
     target = /^[\w-]+(\.[\w-]+)+/.test(target) || target.includes('://') ? `https://${target}` : `https://www.bing.com/search?q=${encodeURIComponent(target)}`;
   }
+  // 只判断「像不像 URL」会让 javascript: / file: / data: 全部通过，
+  // 等于给出一个本地文件读取 + 任意脚本执行通道。
+  const scheme = target.slice(0, target.indexOf(':')).toLowerCase();
+  if (!ALLOWED_SCHEMES.has(scheme) && !(scheme === 'file' && CFG.allowFile)) {
+    throw new Error(`不允许的协议：${scheme}:（仅 http/https/about:blank；需要 file:// 时置 BROWSERD_ALLOW_FILE=1）`);
+  }
   state.loading = true;
   state.lastUrl = target;
   broadcastMeta();
+  // 先挂监听再导航：缓存命中/空白页会在注册前就发完 loadEventFired，变成白等满 20 秒。
+  const loadedP = state.cdp.once('Page.loadEventFired', 20000);
   await state.cdp.send('Page.navigate', { url: target });
-  const loaded = await state.cdp.once('Page.loadEventFired', 20000);
+  const loaded = await loadedP;
   state.loading = false;
   await sleep(loaded ? 120 : 800);
   await refreshMeta();
@@ -494,7 +572,13 @@ async function watchdog() {
 setInterval(watchdog, 5000).unref?.();
 
 /* --------------------------------------------------------------- server */
-const LIVE_HTML = fs.readFileSync(path.join(__dirname, 'live.html'));
+const LIVE_HTML = fs.readFileSync(path.join(__dirname, 'live.html'), 'utf8')
+  .replace('__BROWSERD_VIEW_SECRET__', VIEW_SECRET);
+
+function forbidden(res) {
+  res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+  res.end('forbidden');
+}
 
 function json(res, code, obj) {
   const body = JSON.stringify(obj);
@@ -506,7 +590,7 @@ async function handleCmd(body) {
   const { cmd } = body;
   switch (cmd) {
     case 'goto': return { url: await nav(body.url) };
-    case 'back': await state.cdp.send('Page.navigateToHistoryEntry', { entryId: -1 }).catch(async () => evaluate('history.back()')); await sleep(600); await refreshMeta(); return { url: state.url };
+    case 'back': await evaluate('history.back()'); await sleep(600); await refreshMeta(); return { url: state.url };
     case 'forward': await evaluate('history.forward()'); await sleep(600); await refreshMeta(); return { url: state.url };
     case 'reload': await state.cdp.send('Page.reload', { ignoreCache: !!body.hard }); await sleep(900); await refreshMeta(); return { url: state.url };
     case 'click': await click(Number(body.x), Number(body.y)); return { ok: true, x: body.x, y: body.y };
@@ -515,7 +599,9 @@ async function handleCmd(body) {
     case 'type': await typeText(body.text ?? ''); return { ok: true, chars: (body.text || '').length };
     case 'key': await key(body.name || body.key); return { ok: true };
     case 'scroll': await scrollBy(Number(body.dy || 500)); return { ok: true, dy: body.dy };
-    case 'eval': return { value: await evaluate(body.expression) };
+    case 'eval':
+      if (!CFG.allowEval) throw new Error('eval 已禁用（需要时置 BROWSERD_ALLOW_EVAL=1）');
+      return { value: await evaluate(body.expression) };
     case 'text': return { text: await pageText(Number(body.limit || 8000)) };
     case 'title': return { title: await evaluate('document.title'), url: await evaluate('location.href') };
     case 'resize': await applyViewport(Number(body.w), Number(body.h), Number(body.dpr || state.dpr)); return { vw: state.vw, vh: state.vh };
@@ -523,8 +609,15 @@ async function handleCmd(body) {
     case 'shot': {
       const buf = body.full === false ? state.frame : await shotFull();
       if (body.out) {
-        fs.writeFileSync(body.out, buf);
-        return { path: body.out, bytes: buf.length, vw: state.vw, vh: state.vh, dpr: state.dpr };
+        // 原来 body.out 直接进 writeFileSync，等于给调用方一个任意路径写入原语
+        const dir = path.resolve(CFG.shotDir);
+        const out = path.resolve(dir, String(body.out));
+        if (out !== dir && !out.startsWith(dir + path.sep)) {
+          throw new Error(`shot: out 必须位于 ${dir} 之内`);
+        }
+        fs.mkdirSync(path.dirname(out), { recursive: true });
+        fs.writeFileSync(out, buf);
+        return { path: out, bytes: buf.length, vw: state.vw, vh: state.vh, dpr: state.dpr };
       }
       return { base64: buf.toString('base64'), bytes: buf.length, vw: state.vw, vh: state.vh, dpr: state.dpr };
     }
@@ -541,6 +634,8 @@ function status() {
     frameSeq: state.frameSeq, frameAgeMs: Date.now() - state.frameAt,
     clients: clients.size, chromePid: state.chromePid, targetId: state.targetId,
     uptimeS: Math.round((Date.now() - state.startedAt) / 1000), lastError: state.lastError,
+    lastDialog: state.lastDialog || null,
+    auth: { api: !!API_TOKEN, allowEval: CFG.allowEval, allowFile: CFG.allowFile },
     viewUrl: `http://127.0.0.1:${CFG.port}/`,
   };
 }
@@ -550,9 +645,17 @@ const server = http.createServer(async (req, res) => {
   const p = url.pathname;
 
   if (p === '/' || p === '/index.html') {
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    if (!originOk(req)) return forbidden(res);
+    res.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-security-policy': "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:",
+      'x-content-type-options': 'nosniff',
+    });
     return res.end(LIVE_HTML);
   }
+  if (p === '/health') return json(res, 200, { ok: true });   // 不再泄漏 url/title
+  if (p.startsWith('/api/') && !apiAuthed(req, url)) return forbidden(res);
   if (p === '/api/state') return json(res, 200, status());
   if (p === '/api/shot.jpg') {
     const buf = state.frame || Buffer.alloc(0);
@@ -561,7 +664,12 @@ const server = http.createServer(async (req, res) => {
   }
   if (p === '/api/cmd' && req.method === 'POST') {
     const parts = [];
-    req.on('data', (d) => { parts.push(d); if (parts.length > 512) req.destroy(); });
+    let bytes = 0;
+    req.on('data', (d) => {
+      bytes += d.length;
+      if (bytes > 1024 * 1024) { req.destroy(); return; }   // 1 MiB 上限
+      parts.push(d);
+    });
     req.on('end', async () => {
       let body = {};
       try { body = JSON.parse(Buffer.concat(parts).toString('utf8') || '{}'); } catch { return json(res, 400, { ok: false, error: 'bad json' }); }
@@ -570,12 +678,24 @@ const server = http.createServer(async (req, res) => {
     });
     return;
   }
-  if (p === '/health') return json(res, 200, { ok: true, ...status() });
+
   res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
   res.end('not found');
 });
 
-const wss = new WebSocket.Server({ server, path: '/ws', maxPayload: 2 * 1024 * 1024 });
+const wss = new WebSocket.Server({
+  server,
+  path: '/ws',
+  maxPayload: 2 * 1024 * 1024,
+  // WebSocket 不受同源策略保护：任意网页都能 new WebSocket('ws://127.0.0.1:41777/ws')。
+  // 因此要求面板凭证 ?t=<view secret>（页面正文里的 secret 跨域读不到）。
+  verifyClient: (info, done) => {
+    const u = new URL(info.req.url, `http://127.0.0.1:${CFG.port}`);
+    if (!originOk(info.req)) { LOG('拒绝来源不符的 WS：', info.req.headers.origin); return done(false, 403, 'forbidden origin'); }
+    if (!viewAuthed(u)) { LOG('拒绝缺少面板凭证的 WS 连接'); return done(false, 401, 'unauthorized'); }
+    return done(true);
+  },
+});
 
 wss.on('connection', (ws) => {
   clients.add(ws);
@@ -620,6 +740,8 @@ wss.on('connection', (ws) => {
 
 /* ------------------------------------------------------------------ boot */
 async function main() {
+  ensureToken();
+  try { fs.mkdirSync(CFG.shotDir, { recursive: true }); } catch { /* ignore */ }
   try { fs.mkdirSync('/root/browser-live', { recursive: true }); fs.writeFileSync(CFG.pidFile, String(process.pid)); } catch { /* ignore */ }
 
   // 端口占用检查（本进程重启时先探活）

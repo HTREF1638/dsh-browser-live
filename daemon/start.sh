@@ -17,7 +17,11 @@ NODE=/usr/local/bin/node
 
 mkdir -p "$RUNDIR"
 
-is_up() { curl -s -m 2 "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; }
+# 不依赖 curl：Termux / 最小 Ubuntu 镜像常常没有 curl，
+# 那种环境下 browserd 明明起来了，这里也会一路等到超时、报假失败。
+is_up() {
+  "$NODE" -e "fetch('http://127.0.0.1:${PORT}/health',{signal:AbortSignal.timeout(2000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" >/dev/null 2>&1
+}
 
 stop_all() {
   echo 1 >"$FLAG"
@@ -44,6 +48,9 @@ if is_up; then
 fi
 
 rm -f "$FLAG"
+# eval 是能力最强的指令（可读写页面可见的一切）；daemon 默认关闭，
+# 这里显式开启供 Agent 诊断使用。不需要时删掉这一行即可。
+export BROWSERD_ALLOW_EVAL="${BROWSERD_ALLOW_EVAL:-1}"
 setsid nohup bash "$HERE/keeper.sh" >>"$LOG" 2>&1 &
 echo $! >"$KEEPERPID"
 disown 2>/dev/null || true
