@@ -1,0 +1,662 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * browserd —— 共享 Chromium 与实时可视浏览器服务
+ *
+ * 一个进程同时提供两件事：
+ *   1) 给「人」看和操作：http://127.0.0.1:PORT/ 是实时画面 + 地址栏 + 键鼠转发
+ *   2) 给「Agent（我）」用：POST /api/cmd 一组原子指令（goto/click/type/eval/shot…）
+ * 两边操作的是同一个 Chromium 页面，所以人点一下，我能看见；我跳一页，人也能看见。
+ *
+ * 依赖：仅 Node 内置模块 + ws（从 dsh 的 node_modules 里找）。
+ */
+
+const http = require('node:http');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+
+/* ------------------------------------------------------------------ deps */
+function loadWs() {
+  const tries = [
+    'ws',
+    '/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/ws',
+    path.join(process.env.DSH_PREFIX || '/usr/local/lib/node_modules/@deepseek-ai/dsh', 'node_modules/ws'),
+  ];
+  for (const t of tries) {
+    try { return require(t); } catch { /* next */ }
+  }
+  throw new Error('找不到 ws 模块（需要 /usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/ws）');
+}
+const WebSocket = loadWs();
+
+/* ---------------------------------------------------------------- config */
+const CFG = {
+  port: Number(process.env.BROWSERD_PORT || 41777),
+  cdpPort: Number(process.env.BROWSERD_CDP_PORT || 9222),
+  chrome:
+    process.env.BROWSERD_CHROME ||
+    '/root/.cache/ms-playwright/chromium_headless_shell-1243/chrome-headless-shell-linux-arm64/chrome-headless-shell',
+  libs: process.env.BROWSERD_LIBS || '/root/browser-live/sysroot/usr/lib/aarch64-linux-gnu',
+  profile: process.env.BROWSERD_PROFILE || '/root/browser-live/profile',
+  home: process.env.BROWSERD_HOME || 'https://cn.bing.com',
+  vw: Number(process.env.BROWSERD_W || 412),
+  vh: Number(process.env.BROWSERD_H || 860),
+  dpr: Number(process.env.BROWSERD_DPR || 2),
+  quality: Number(process.env.BROWSERD_QUALITY || 72),
+  pidFile: '/root/browser-live/browserd.pid',
+};
+
+const LOG = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+
+/* ------------------------------------------------------------------- CDP */
+class CDP {
+  constructor(url) {
+    this.url = url;
+    this.seq = 0;
+    this.pending = new Map();
+    this.listeners = new Map();
+    this.closed = false;
+    this.ready = new Promise((resolve, reject) => {
+      this.ws = new WebSocket(url, { perMessageDeflate: false, maxPayload: 64 * 1024 * 1024 });
+      this.ws.on('open', () => resolve(this));
+      this.ws.on('error', reject);
+      this.ws.on('close', () => {
+        this.closed = true;
+        for (const [, p] of this.pending) p.reject(new Error('CDP closed'));
+        this.pending.clear();
+      });
+      this.ws.on('message', (raw) => {
+        let msg;
+        try { msg = JSON.parse(raw.toString()); } catch { return; }
+        if (msg.id && this.pending.has(msg.id)) {
+          const p = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          if (msg.error) p.reject(new Error(`${p.method}: ${msg.error.message}`));
+          else p.resolve(msg.result);
+          return;
+        }
+        if (msg.method) {
+          const set = this.listeners.get(msg.method);
+          if (set) for (const cb of set) { try { cb(msg.params); } catch (e) { LOG('listener', msg.method, e.message); } }
+        }
+      });
+    });
+  }
+  send(method, params = {}, timeoutMs = 30000) {
+    if (this.closed) return Promise.reject(new Error('CDP closed'));
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`${method} timeout`)); }, timeoutMs);
+      this.pending.set(id, {
+        method,
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  on(method, cb) {
+    if (!this.listeners.has(method)) this.listeners.set(method, new Set());
+    this.listeners.get(method).add(cb);
+    return () => this.listeners.get(method).delete(cb);
+  }
+  once(method, timeoutMs = 20000) {
+    return new Promise((resolve) => {
+      const off = this.on(method, (p) => { off(); resolve(p); });
+      if (timeoutMs > 0) setTimeout(() => { off(); resolve(null); }, timeoutMs);
+    });
+  }
+  close() { try { this.ws.close(); } catch { /* ignore */ } }
+}
+
+/* ------------------------------------------------------------ http utils */
+const get = (url, timeoutMs = 5000) =>
+  new Promise((resolve, reject) => {
+    const req = http.get(url, { timeout: timeoutMs }, (res) => {
+      const parts = [];
+      res.on('data', (d) => parts.push(d));
+      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(parts).toString('utf8') }));
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+  });
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* -------------------------------------------------------------- browser */
+const state = {
+  chromePid: null,
+  cdp: null,
+  targetId: null,
+  vw: CFG.vw,
+  vh: CFG.vh,
+  dpr: CFG.dpr,
+  frame: null,        // Buffer jpeg
+  frameSeq: 0,
+  frameAt: 0,
+  url: 'about:blank',
+  title: '',
+  loading: false,
+  lastError: null,
+  lastUrl: null,
+  startedAt: Date.now(),
+};
+
+const clients = new Set();       // live-view websockets
+const connSeq = new Map();       // ws -> 连接序号（最新连接的页面拥有视口尺寸的主导权）
+let lastConnSeq = 0;
+
+function broadcastMeta() {
+  const meta = JSON.stringify({
+    t: 'meta',
+    url: state.url,
+    title: state.title,
+    vw: state.vw,
+    vh: state.vh,
+    loading: state.loading,
+    clients: clients.size,
+  });
+  for (const ws of clients) { try { ws.send(meta); } catch { /* ignore */ } }
+}
+
+function broadcastFrame(buf) {
+  for (const ws of clients) {
+    try { ws.send(buf, { binary: true }); } catch { /* ignore */ }
+  }
+}
+
+/* --------------------------------------------------------- chrome launch */
+async function probeCdp() {
+  try {
+    const r = await get(`http://127.0.0.1:${CFG.cdpPort}/json/version`, 1500);
+    if (r.status !== 200) return null;
+    return JSON.parse(r.body);
+  } catch { return null; }
+}
+
+async function launchChrome() {
+  const existing = await probeCdp();
+  if (existing) { LOG('复用已有 Chromium', existing.Browser); return; }
+
+  if (!fs.existsSync(CFG.chrome)) throw new Error(`Chromium 不存在：${CFG.chrome}`);
+  fs.mkdirSync(CFG.profile, { recursive: true });
+  const args = [
+    '--headless',
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-dev-shm-usage',
+    '--disable-gpu',
+    '--disable-software-rasterizer',
+    '--hide-scrollbars',
+    '--mute-audio',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-background-timer-throttling',
+    '--disable-renderer-backgrounding',
+    '--disable-features=Translate,MediaRouter,OptimizationHints',
+    `--remote-debugging-port=${CFG.cdpPort}`,
+    '--remote-allow-origins=*',
+    `--user-data-dir=${CFG.profile}`,
+    `--window-size=${CFG.vw},${CFG.vh}`,
+    '--lang=zh-CN',
+    'about:blank',
+  ];
+  const env = { ...process.env };
+  env.LD_LIBRARY_PATH = [CFG.libs, env.LD_LIBRARY_PATH].filter(Boolean).join(':');
+  env.HOME = CFG.profile;
+  env.FONTCONFIG_FILE = process.env.FONTCONFIG_FILE || '/root/browser-live/fonts.conf';
+  env.FONTCONFIG_PATH = process.env.FONTCONFIG_PATH || '/root/browser-live';
+  env.XDG_CACHE_HOME = '/root/browser-live/fontcache';
+  env.TZ = env.TZ || 'Asia/Shanghai';
+  env.LANG = 'zh_CN.UTF-8';
+  env.LANGUAGE = 'zh_CN';
+
+  const child = spawn(CFG.chrome, args, { env, stdio: ['ignore', 'pipe', 'pipe'], detached: false });
+  state.chromePid = child.pid;
+  const tail = [];
+  const capture = (buf) => {
+    for (const line of buf.toString().split('\n')) {
+      if (!line.trim()) continue;
+      tail.push(line);
+      if (tail.length > 60) tail.shift();
+    }
+  };
+  child.stdout.on('data', capture);
+  child.stderr.on('data', capture);
+  child.on('exit', (code, sig) => {
+    LOG(`Chromium 退出 code=${code} sig=${sig}`);
+    LOG('Chromium 最后输出:\n' + tail.slice(-12).join('\n'));
+    state.chromePid = null;
+  });
+
+  const deadline = Date.now() + 25000;
+  while (Date.now() < deadline) {
+    const v = await probeCdp();
+    if (v) { LOG('Chromium 就绪', v.Browser); return; }
+    await sleep(250);
+  }
+  throw new Error(`Chromium 启动超时\n${tail.slice(-8).join('')}`);
+}
+
+async function pageTarget() {
+  const r = await get(`http://127.0.0.1:${CFG.cdpPort}/json/list`);
+  const list = JSON.parse(r.body || '[]');
+  const page = list.find((t) => t.type === 'page');
+  if (page) return page;
+  // 新建一个空白页（新版 Chromium 要求 PUT）
+  await new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port: CFG.cdpPort, path: '/json/new?about:blank', method: 'PUT' },
+      (res) => { res.resume(); res.on('end', resolve); });
+    req.on('error', resolve);
+    req.end();
+  });
+  const r2 = await get(`http://127.0.0.1:${CFG.cdpPort}/json/list`);
+  return JSON.parse(r2.body || '[]').find((t) => t.type === 'page');
+}
+
+async function attach() {
+  const target = await pageTarget();
+  if (!target) throw new Error('没有可用的页面 target');
+  state.targetId = target.id;
+  const cdp = await new CDP(target.webSocketDebuggerUrl).ready;
+  state.cdp = cdp;
+
+  cdp.on('Page.screencastFrame', (p) => {
+    state.frame = Buffer.from(p.data, 'base64');
+    state.frameSeq++;
+    state.frameAt = Date.now();
+    broadcastFrame(state.frame);
+    cdp.send('Page.screencastFrameAck', { sessionId: p.sessionId }).catch(() => {});
+  });
+  cdp.on('Page.frameNavigated', (p) => {
+    if (p.frame && !p.frame.parentId) { state.url = p.frame.url; broadcastMeta(); }
+  });
+  cdp.on('Page.loadEventFired', () => { state.loading = false; broadcastMeta(); });
+  cdp.on('Page.windowOpen', (p) => {
+    if (p && p.url) { LOG('window.open → 当前页打开', p.url); nav(p.url).catch(() => {}); }
+  });
+  cdp.on('Page.javascriptDialogOpening', (p) => {
+    LOG('dialog:', p.type, p.message);
+    cdp.send('Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
+  });
+
+  await cdp.send('Page.enable');
+  await cdp.send('Runtime.enable');
+  await cdp.send('Page.setLifecycleEventsEnabled', { enabled: true }).catch(() => {});
+  await applyViewport(state.vw, state.vh, state.dpr);
+  await cdp.send('Page.startScreencast', {
+    format: 'jpeg', quality: CFG.quality, maxWidth: 0, maxHeight: 0, everyNthFrame: 1,
+  });
+  await seedFrame();
+  LOG('已接管页面', target.id);
+}
+
+async function seedFrame() {
+  try {
+    const shot = await state.cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: CFG.quality });
+    state.frame = Buffer.from(shot.data, 'base64');
+    state.frameAt = Date.now();
+  } catch { /* ignore */ }
+}
+
+async function applyViewport(w, h, dpr) {
+  const width = Math.max(240, Math.min(1600, Math.round(w)));
+  const height = Math.max(120, Math.min(3000, Math.round(h)));
+  if (width === state.vw && height === state.vh && dpr === state.dpr) return;
+  state.vw = width; state.vh = height; state.dpr = dpr;
+  await state.cdp.send('Emulation.setDeviceMetricsOverride', {
+    width, height, deviceScaleFactor: dpr, mobile: false, screenWidth: width, screenHeight: height,
+  });
+  broadcastMeta();
+  LOG(`视口 ${width}x${height} @${dpr}x`);
+}
+
+async function refreshMeta() {
+  try {
+    const r = await state.cdp.send('Runtime.evaluate', {
+      expression: 'JSON.stringify({u:location.href,t:document.title})',
+      returnByValue: true,
+    });
+    const v = JSON.parse(r.result.value || '{}');
+    const nu = v.u || state.url;
+    const nt = String(v.t ?? '');
+    if (nu !== state.url || nt !== state.title) {
+      state.url = nu;
+      state.title = nt;
+      broadcastMeta();
+    }
+  } catch { /* ignore */ }
+}
+setInterval(refreshMeta, 1500).unref?.();
+
+/* ------------------------------------------------------------- actions */
+const KEYMAP = {
+  Enter: { key: 'Enter', code: 'Enter', vk: 13, text: '\r' },
+  Backspace: { key: 'Backspace', code: 'Backspace', vk: 8 },
+  Tab: { key: 'Tab', code: 'Tab', vk: 9 },
+  Escape: { key: 'Escape', code: 'Escape', vk: 27 },
+  ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', vk: 38 },
+  ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', vk: 40 },
+  ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37 },
+  ArrowRight: { key: 'ArrowRight', code: 'ArrowRight', vk: 39 },
+  Home: { key: 'Home', code: 'Home', vk: 36 },
+  End: { key: 'End', code: 'End', vk: 35 },
+  PageUp: { key: 'PageUp', code: 'PageUp', vk: 33 },
+  PageDown: { key: 'PageDown', code: 'PageDown', vk: 34 },
+  Delete: { key: 'Delete', code: 'Delete', vk: 46 },
+  Space: { key: ' ', code: 'Space', vk: 32, text: ' ' },
+};
+
+async function mouse(type, x, y, extra = {}) {
+  await state.cdp.send('Input.dispatchMouseEvent', {
+    type, x: Math.round(x), y: Math.round(y),
+    button: extra.button ?? 'left',
+    buttons: extra.buttons ?? 0,
+    clickCount: extra.clickCount ?? 0,
+    ...extra.more,
+  });
+}
+
+async function click(x, y) {
+  await mouse('mouseMoved', x, y, { button: 'none', buttons: 0 });
+  await mouse('mousePressed', x, y, { buttons: 1, clickCount: 1 });
+  await sleep(18);
+  await mouse('mouseReleased', x, y, { buttons: 0, clickCount: 1 });
+}
+
+async function key(name) {
+  const k = KEYMAP[name] || KEYMAP[name?.[0]?.toUpperCase() + name?.slice?.(1)] || null;
+  if (!k) throw new Error(`未知键名：${name}`);
+  const base = { key: k.key, code: k.code, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk };
+  if (k.text) {
+    await state.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...base, text: k.text, unmodifiedText: k.text });
+  } else {
+    await state.cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...base });
+  }
+  await state.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base });
+}
+
+async function typeText(text) {
+  if (!text) return;
+  await state.cdp.send('Input.insertText', { text });
+}
+
+async function nav(url) {
+  let target = String(url || '').trim();
+  if (!target) throw new Error('空 URL');
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(target)) {
+    target = /^[\w-]+(\.[\w-]+)+/.test(target) || target.includes('://') ? `https://${target}` : `https://www.bing.com/search?q=${encodeURIComponent(target)}`;
+  }
+  state.loading = true;
+  state.lastUrl = target;
+  broadcastMeta();
+  await state.cdp.send('Page.navigate', { url: target });
+  const loaded = await state.cdp.once('Page.loadEventFired', 20000);
+  state.loading = false;
+  await sleep(loaded ? 120 : 800);
+  await refreshMeta();
+  return state.url;
+}
+
+async function evaluate(expression) {
+  const r = await state.cdp.send('Runtime.evaluate', {
+    expression, returnByValue: true, awaitPromise: true, userGesture: true,
+  });
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+  return r.result?.value;
+}
+
+async function clickSelector(selector) {
+  const box = await evaluate(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return null;
+    el.scrollIntoView({block:'center', inline:'center'});
+    const r = el.getBoundingClientRect();
+    return {x: r.left + r.width/2, y: r.top + r.height/2, w: r.width, h: r.height};
+  })()`);
+  if (!box) throw new Error(`找不到元素：${selector}`);
+  await click(box.x, box.y);
+  return box;
+}
+
+async function clickText(text) {
+  const box = await evaluate(`(() => {
+    const wanted = ${JSON.stringify(text)}.trim();
+    const cands = [...document.querySelectorAll('a,button,[role=button],input[type=submit],input[type=button],[onclick],label,li,span,div')];
+    const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+    let hit = cands.find((el) => norm(el.innerText) === wanted || norm(el.value) === wanted);
+    if (!hit) hit = cands.find((el) => { const t = norm(el.innerText) || norm(el.value); return t && t.includes(wanted) && t.length <= wanted.length + 30; });
+    if (!hit) return null;
+    hit.scrollIntoView({block:'center', inline:'center'});
+    const r = hit.getBoundingClientRect();
+    if (!r.width || !r.height) return null;
+    return {x: r.left + r.width/2, y: r.top + r.height/2, tag: hit.tagName, text: norm(hit.innerText || hit.value).slice(0, 120)};
+  })()`);
+  if (!box) throw new Error(`找不到文字元素：${text}`);
+  await click(box.x, box.y);
+  return box;
+}
+
+async function scrollBy(dy) {
+  await state.cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseWheel', x: Math.round(state.vw / 2), y: Math.round(state.vh / 2),
+    deltaX: 0, deltaY: dy, button: 'none', buttons: 0,
+  });
+}
+
+async function pageText(limit = 8000) {
+  return evaluate(`document.body ? document.body.innerText.slice(0, ${limit}) : ''`);
+}
+
+async function shotFull() {
+  const r = await state.cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 85, captureBeyondViewport: false });
+  return Buffer.from(r.data, 'base64');
+}
+
+/* ---------------------------------------------------------- watchdog */
+let restarting = false;
+let crashTimes = [];
+async function watchdog() {
+  if (restarting) return;
+  if (state.chromePid && state.cdp && !state.cdp.closed) return;
+  restarting = true;
+  try {
+    crashTimes = crashTimes.filter((t) => Date.now() - t < 60000);
+    crashTimes.push(Date.now());
+    if (crashTimes.length > 4) {
+      LOG('Chromium 一分钟内崩溃 4 次，暂停自愈 30 秒');
+      await sleep(30000);
+      crashTimes = [];
+      restarting = false;
+      return;
+    }
+    LOG('看门狗：重建浏览器');
+    state.cdp = null;
+    try { state.chromePid && process.kill(state.chromePid, 'SIGKILL'); } catch { /* ignore */ }
+    state.chromePid = null;
+    await sleep(500);
+    await launchChrome();
+    await attach();
+    await seedFrame();
+    if (state.lastUrl && /^https?:/i.test(state.lastUrl)) {
+      await nav(state.lastUrl).catch(() => {});
+      LOG('看门狗：已回到', state.lastUrl);
+    }
+    LOG('看门狗：已恢复');
+  } catch (e) {
+    LOG('看门狗失败', e.message);
+  } finally {
+    restarting = false;
+  }
+}
+setInterval(watchdog, 5000).unref?.();
+
+/* --------------------------------------------------------------- server */
+const LIVE_HTML = fs.readFileSync(path.join(__dirname, 'live.html'));
+
+function json(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(body);
+}
+
+async function handleCmd(body) {
+  const { cmd } = body;
+  switch (cmd) {
+    case 'goto': return { url: await nav(body.url) };
+    case 'back': await state.cdp.send('Page.navigateToHistoryEntry', { entryId: -1 }).catch(async () => evaluate('history.back()')); await sleep(600); await refreshMeta(); return { url: state.url };
+    case 'forward': await evaluate('history.forward()'); await sleep(600); await refreshMeta(); return { url: state.url };
+    case 'reload': await state.cdp.send('Page.reload', { ignoreCache: !!body.hard }); await sleep(900); await refreshMeta(); return { url: state.url };
+    case 'click': await click(Number(body.x), Number(body.y)); return { ok: true, x: body.x, y: body.y };
+    case 'clickSel': return { ok: true, ...(await clickSelector(body.selector)) };
+    case 'clickText': return { ok: true, ...(await clickText(body.text)) };
+    case 'type': await typeText(body.text ?? ''); return { ok: true, chars: (body.text || '').length };
+    case 'key': await key(body.name || body.key); return { ok: true };
+    case 'scroll': await scrollBy(Number(body.dy || 500)); return { ok: true, dy: body.dy };
+    case 'eval': return { value: await evaluate(body.expression) };
+    case 'text': return { text: await pageText(Number(body.limit || 8000)) };
+    case 'title': return { title: await evaluate('document.title'), url: await evaluate('location.href') };
+    case 'resize': await applyViewport(Number(body.w), Number(body.h), Number(body.dpr || state.dpr)); return { vw: state.vw, vh: state.vh };
+    case 'wait': await sleep(Number(body.ms || 500)); return { ok: true };
+    case 'shot': {
+      const buf = body.full === false ? state.frame : await shotFull();
+      if (body.out) {
+        fs.writeFileSync(body.out, buf);
+        return { path: body.out, bytes: buf.length, vw: state.vw, vh: state.vh, dpr: state.dpr };
+      }
+      return { base64: buf.toString('base64'), bytes: buf.length, vw: state.vw, vh: state.vh, dpr: state.dpr };
+    }
+    case 'status': return status();
+    case 'ping': return { pong: true };
+    default: throw new Error(`未知指令：${cmd}`);
+  }
+}
+
+function status() {
+  return {
+    url: state.url, title: state.title, loading: state.loading,
+    vw: state.vw, vh: state.vh, dpr: state.dpr,
+    frameSeq: state.frameSeq, frameAgeMs: Date.now() - state.frameAt,
+    clients: clients.size, chromePid: state.chromePid, targetId: state.targetId,
+    uptimeS: Math.round((Date.now() - state.startedAt) / 1000), lastError: state.lastError,
+    viewUrl: `http://127.0.0.1:${CFG.port}/`,
+  };
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://127.0.0.1:${CFG.port}`);
+  const p = url.pathname;
+
+  if (p === '/' || p === '/index.html') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    return res.end(LIVE_HTML);
+  }
+  if (p === '/api/state') return json(res, 200, status());
+  if (p === '/api/shot.jpg') {
+    const buf = state.frame || Buffer.alloc(0);
+    res.writeHead(200, { 'content-type': 'image/jpeg', 'content-length': buf.length, 'cache-control': 'no-store' });
+    return res.end(buf);
+  }
+  if (p === '/api/cmd' && req.method === 'POST') {
+    const parts = [];
+    req.on('data', (d) => { parts.push(d); if (parts.length > 512) req.destroy(); });
+    req.on('end', async () => {
+      let body = {};
+      try { body = JSON.parse(Buffer.concat(parts).toString('utf8') || '{}'); } catch { return json(res, 400, { ok: false, error: 'bad json' }); }
+      try { json(res, 200, { ok: true, ...(await handleCmd(body)) }); }
+      catch (e) { json(res, 500, { ok: false, error: e.message }); }
+    });
+    return;
+  }
+  if (p === '/health') return json(res, 200, { ok: true, ...status() });
+  res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+  res.end('not found');
+});
+
+const wss = new WebSocket.Server({ server, path: '/ws', maxPayload: 2 * 1024 * 1024 });
+
+wss.on('connection', (ws) => {
+  clients.add(ws);
+  const mySeq = ++lastConnSeq;
+  connSeq.set(ws, mySeq);
+  ws.send(JSON.stringify({ t: 'meta', url: state.url, title: state.title, vw: state.vw, vh: state.vh, loading: state.loading, clients: clients.size }));
+  if (state.frame) ws.send(state.frame, { binary: true });
+  broadcastMeta();
+
+  ws.on('message', async (raw) => {
+    let m;
+    try { m = JSON.parse(raw.toString()); } catch { return; }
+    try {
+      switch (m.t) {
+        case 'click': await click(m.x * state.vw, m.y * state.vh); break;
+        case 'move': await mouse('mouseMoved', m.x * state.vw, m.y * state.vh, { button: 'none', buttons: 0 }); break;
+        case 'wheel': await scrollBy(m.dy); break;
+        case 'key': await key(m.name); break;
+        case 'text': await typeText(m.text); break;
+        case 'goto': await nav(m.url); break;
+        case 'back': await evaluate('history.back()'); break;
+        case 'forward': await evaluate('history.forward()'); break;
+        case 'reload': await state.cdp.send('Page.reload', {}); break;
+        case 'resize': {
+          // 只有最新连接的面板能改视口，避免旧页面（含僵尸连接）抢尺寸
+          if (connSeq.get(ws) === lastConnSeq) await applyViewport(m.w, m.h, m.dpr || 2);
+          break;
+        }
+        default: break;
+      }
+    } catch (e) { LOG('ws cmd 失败', m.t, e.message); }
+  });
+  ws.on('close', () => {
+    clients.delete(ws);
+    const wasNewest = connSeq.get(ws) === lastConnSeq;
+    connSeq.delete(ws);
+    if (wasNewest) lastConnSeq = Math.max(0, ...connSeq.values());
+    broadcastMeta();
+  });
+  ws.on('error', () => { /* ignore */ });
+});
+
+/* ------------------------------------------------------------------ boot */
+async function main() {
+  try { fs.mkdirSync('/root/browser-live', { recursive: true }); fs.writeFileSync(CFG.pidFile, String(process.pid)); } catch { /* ignore */ }
+
+  // 端口占用检查（本进程重启时先探活）
+  server.on('error', (e) => {
+    if (e.code === 'EADDRINUSE') {
+      LOG(`端口 ${CFG.port} 已被占用，可能已有实例在跑：http://127.0.0.1:${CFG.port}/`);
+      process.exit(0);
+    }
+    LOG('server error', e.message);
+    process.exit(1);
+  });
+
+  await new Promise((resolve) => server.listen(CFG.port, '127.0.0.1', resolve));
+  LOG(`实时视图 http://127.0.0.1:${CFG.port}/`);
+
+  await launchChrome();
+  await attach();
+  if (process.env.BROWSERD_NO_NAV !== '1') {
+    await nav(process.env.BROWSERD_HOME_OVERRIDE || CFG.home).catch((e) => LOG('首页加载失败', e.message));
+  }
+  LOG('就绪');
+}
+
+process.on('uncaughtException', (e) => {
+  state.lastError = e.message;
+  LOG('uncaughtException', e.stack || e.message);
+});
+process.on('unhandledRejection', (e) => {
+  state.lastError = String(e && e.message || e);
+  LOG('unhandledRejection', state.lastError);
+});
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    LOG(`收到 ${sig}，退出`);
+    try { if (state.chromePid) process.kill(state.chromePid, 'SIGTERM'); } catch { /* ignore */ }
+    process.exit(0);
+  });
+}
+
+main().catch((e) => { LOG('启动失败', e.message); process.exit(1); });

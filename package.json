@@ -1,0 +1,39 @@
+{
+  "name": "dsh-browser-live",
+  "version": "0.1.0",
+  "description": "DSH 内置浏览器：Agent 与人类共用同一个 Chromium（可点击、可输入、可过验证码），并提供 browser_* 工具",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-mcp-client": "0.2.1-rc.2"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HTREF1638/dsh-browser-live.git"
+  },
+  "homepage": "https://github.com/HTREF1638/dsh-browser-live#readme",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "browser",
+    "chromium",
+    "cdp",
+    "screencast"
+  ],
+  "author": "HTREF1638"
+}

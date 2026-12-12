@@ -1,0 +1,4 @@
+# dsh-browser-live bundle patch：宿主半侧一个插件行；浏览器半侧由 package.json 的 dsh.client 发现。
+- insert:
+    - id: dsh-browser-live
+      name: 'dsh-browser-live'
