@@ -573,8 +573,14 @@ async function nav(url) {
   broadcastMeta();
   // 先挂监听再导航：缓存命中/空白页会在注册前就发完 loadEventFired，变成白等满 20 秒。
   const loadedP = state.cdp.once('Page.loadEventFired', 20000);
-  await state.cdp.send('Page.navigate', { url: target });
-  const loaded = await loadedP;
+  try {
+    // 网络抖动时 CDP 的 Page.navigate 本身也可能超时；不能因此把整个工具调用判死
+    await state.cdp.send('Page.navigate', { url: target }, 15000);
+  } catch (e) {
+    LOG('导航指令未在 15s 内返回：', e.message);
+    await state.cdp.send('Page.stopLoading', {}).catch(() => {});
+  }
+  const loaded = await Promise.race([loadedP, sleep(20000)]);
   state.loading = false;
   await sleep(loaded ? 300 : 900);
   await refreshMeta();
