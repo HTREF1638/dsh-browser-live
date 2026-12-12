@@ -94,7 +94,7 @@
 
   // 由 browserd 在返回本页时注入：仅本页面持有，跨域读不到，因此任意网页无法直连 WS
   const VIEW_SECRET = '__BROWSERD_VIEW_SECRET__';
-  let ws = null, connected = false, meta = { vw: 412, vh: 860, url: 'about:blank', title: '' };
+  let ws = null, connected = false, attempts = 0, everConnected = false, meta = { vw: 412, vh: 860, url: 'about:blank', title: '' };
   let pendingBitmap = null, drawing = false;
 
   function setConnected(on) {
@@ -135,10 +135,26 @@
     ws = new WebSocket(`${proto}://${location.host}/ws?t=${encodeURIComponent(VIEW_SECRET)}`);
     ws.binaryType = 'blob';
     ws.onopen = () => {
+      everConnected = true;
+      attempts = 0;
       setConnected(true);
       syncSize();
     };
-    ws.onclose = () => { setConnected(false); setTimeout(connect, 1200); };
+    ws.onclose = () => {
+      setConnected(false);
+      // 若长时间连不上（例如 daemon 重启后面板凭证失效），自动重载一次拿新凭证
+      attempts += 1;
+      if (!everConnected && attempts >= 4) {
+        try {
+          if (!sessionStorage.getItem('dshbl-reloaded')) {
+            sessionStorage.setItem('dshbl-reloaded', '1');
+            location.reload();
+            return;
+          }
+        } catch (e) { /* ignore */ }
+      }
+      setTimeout(connect, 1200);
+    };
     ws.onerror = () => { setConnected(false); };
     ws.onmessage = (ev) => {
       if (typeof ev.data === 'string') {

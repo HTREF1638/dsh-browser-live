@@ -62,7 +62,26 @@ const LOG = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
    面板页面则用「打开时注入的一次性 view secret」连 WebSocket，
    使任意网页无法凭 Origin 直连 WS（跨域读不到页面正文里的 secret）。 */
 let API_TOKEN = (process.env.BROWSERD_TOKEN || '').trim();
-const VIEW_SECRET = crypto.randomBytes(18).toString('base64url');
+const VIEW_SECRET_FILE = process.env.BROWSERD_VIEW_SECRET_FILE
+  || path.join(path.dirname(CFG.tokenFile || '/root/browser-live/token'), 'view-secret');
+
+/** 面板凭证：落盘复用，daemon 重启后已经打开的面板仍能重连（否则每次重启都要手动刷） */
+function ensureViewSecret() {
+  const env = (process.env.BROWSERD_VIEW_SECRET || '').trim();
+  if (env) return env;
+  try {
+    const t = fs.readFileSync(VIEW_SECRET_FILE, 'utf8').trim();
+    if (t) return t;
+  } catch { /* ignore */ }
+  const v = crypto.randomBytes(18).toString('base64url');
+  try {
+    fs.mkdirSync(path.dirname(VIEW_SECRET_FILE), { recursive: true });
+    fs.writeFileSync(VIEW_SECRET_FILE, v, { mode: 0o600 });
+    fs.chmodSync(VIEW_SECRET_FILE, 0o600);
+  } catch (e) { LOG('view-secret 落盘失败（仅内存生效）:', e.message); }
+  return v;
+}
+const VIEW_SECRET = ensureViewSecret();
 
 function ensureToken() {
   if (API_TOKEN) return API_TOKEN;
