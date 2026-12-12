@@ -1,7 +1,7 @@
 {
   "name": "dsh-browser-live",
   "version": "0.1.0",
-  "description": "DSH 内置浏览器：Agent 与人类共用同一个 Chromium（可点击、可输入、可过验证码），并提供 browser_* 工具",
+  "description": "DSH 内置浏览器：Agent 与用户共享同一个 Chromium 会话（可点击、可输入、可完成验证码），并提供 browser_* 工具",
   "type": "module",
   "main": "lib/index.js",
   "exports": {

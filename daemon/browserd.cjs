@@ -4,9 +4,9 @@
  * browserd —— 共享 Chromium 与实时可视浏览器服务
  *
  * 一个进程同时提供两件事：
- *   1) 给「人」看和操作：http://127.0.0.1:PORT/ 是实时画面 + 地址栏 + 键鼠转发
- *   2) 给「Agent（我）」用：POST /api/cmd 一组原子指令（goto/click/type/eval/shot…）
- * 两边操作的是同一个 Chromium 页面，所以人点一下，我能看见；我跳一页，人也能看见。
+ *   1) 供用户查看与操作：http://127.0.0.1:PORT/ 提供实时画面、地址栏与输入转发
+ *   2) 供 Agent 调用：POST /api/cmd 提供一组原子指令（goto/click/type/eval/shot…）
+ * 两侧操作同一个 Chromium 页面：用户的每次点击都会反映到 Agent 侧，Agent 的每次导航也会立即呈现给用户。
  *
  * 依赖：仅 Node 内置模块 + ws（从 dsh 的 node_modules 里找）。
  */

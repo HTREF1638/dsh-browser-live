@@ -1,20 +1,20 @@
 # dsh-browser-live
 
-**DSH 原生插件：让 Agent 和你共用同一块浏览器屏幕。**
+**DSH 原生插件：让 Agent 与用户共享同一个浏览器会话。**
 
-左侧一个竖标签 → 点开就是抽屉里的实时浏览器：你用手指点、划、打字；Agent 用 `browser_*` 工具导航、点击、填表。
-两边操作的是**同一个 Chromium**、同一页、同一份 Cookie，所以「登录、扫码、短信验证码、滑块人机验证、支付确认」这类只有人能做的步骤，可以自然交棒：
+左侧边缘一个竖标签 → 点开即为抽屉式实时浏览器：用户可触摸点击、滑动、键盘输入；Agent 通过 `browser_*` 工具导航、点击与填表。
+两侧操作对象是**同一个 Chromium 实例**、同一页面、同一份 Cookie，因此「登录、扫码、短信验证码、滑块人机验证、支付确认」这类只能由用户完成的步骤，可以自然交接：
 
 ```
 Agent: browser_open → 填账号密码 → 看到滑块 → 说明一句 → browser_wait_human
                                         ↓
-                              你在抽屉里拖一下滑块
+                              用户在抽屉中完成滑块验证
                                         ↓
-Agent: URL 变了，browser_wait_human 立刻返回 → 继续干活
+Agent: URL 变化，browser_wait_human 立即返回 → 继续执行后续步骤
 ```
 
 ```
-┌──────────── 你的手机浏览器（DSH Web GUI）────────────┐
+┌──────────── 用户的浏览器（DSH Web GUI）────────────┐
 │  [浏览器] ← 左侧竖标签                               │
 │   ┌──────────── 抽屉 4:3 ────────────┐              │
 │   │  ‹ › ⟳ [地址栏] 打开 ⌨ ⤢          │              │
@@ -36,9 +36,9 @@ Agent: URL 变了，browser_wait_human 立刻返回 → 继续干活
 
 ## 为什么不用 iframe 直接开网页
 
-目标站点普遍带 `X-Frame-Options`，iframe 会白屏，而且 Agent 摸不到 DOM。这里用真 Chromium：
-`Page.startScreencast` 推 JPEG 帧给人看，`Input.dispatchMouseEvent / dispatchKeyEvent / insertText` 把人的操作回放进去。
-于是**不受同源策略限制**，并且人和 Agent 共享同一个会话。
+目标站点普遍携带 `X-Frame-Options`，直接使用 iframe 会导致白屏，且 Agent 无法访问其 DOM。此处改用真实 Chromium：
+由 `Page.startScreencast` 推送 JPEG 帧供用户查看，由 `Input.dispatchMouseEvent / dispatchKeyEvent / insertText` 将用户操作回放进渲染进程。
+因此**不受同源策略限制**，并且用户与 Agent 共享同一个会话。
 
 ## 组成
 
@@ -109,13 +109,13 @@ bash scripts/uninstall.sh
 
 | 工具 | 说明 |
 |---|---|
-| `browser_open` | 打开网址（非网址按搜索词），人同步看见 |
+| `browser_open` | 打开网址（非网址按搜索词处理），用户可同步查看 |
 | `browser_look` | URL/标题/视口 + 实时截图（图片直回会话，同时落盘） |
 | `browser_do` | `click` / `click_text` / `click_selector` / `type` / `key` / `scroll` / `eval` / `resize` |
 | `browser_read` | 结构化状态 + 正文文本 |
 | `browser_wait_human` | 交棒：等页面跳转（登录完成 / 验证码通过 / 扫码确认），超时返回 |
 
-工具只有在**新会话**里才会挂上（Cordis 提供方不接管已激活的会话）。
+工具仅在**新建会话**中挂载（Cordis 提供方不接管已激活的会话）。
 
 ## 命令行（备用通道）
 
