@@ -611,7 +611,8 @@ async function handleCmd(body) {
       if (body.out) {
         // 原来 body.out 直接进 writeFileSync，等于给调用方一个任意路径写入原语
         const dir = path.resolve(CFG.shotDir);
-        const out = path.resolve(dir, String(body.out));
+        const raw = String(body.out);
+        const out = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(dir, raw);
         if (out !== dir && !out.startsWith(dir + path.sep)) {
           throw new Error(`shot: out 必须位于 ${dir} 之内`);
         }

@@ -146,9 +146,12 @@ function num(v, name) {
         break;
       }
       case 'shot': {
-        const out = path.resolve(rest.find((a) => !a.startsWith('--')) || 'shot.jpg');
+        // 截图只能落在 daemon 的 BROWSERD_SHOTS 目录里：这里只传文件名，
+        // 由 daemon 决定实际路径并回显（避免越界写入）。
+        const given = rest.find((a) => !a.startsWith('--'));
+        const name = given ? path.basename(given) : `shot-${Date.now()}.jpg`;
         const full = !rest.includes('--viewport');
-        const r = await call({ cmd: 'shot', out, full });
+        const r = await call({ cmd: 'shot', out: name, full });
         console.log(JSON.stringify(r));
         break;
       }
@@ -166,7 +169,7 @@ function num(v, name) {
   scroll <dy>                 滚动，正数向下
   eval "<JS>"                 执行 JS 并返回值
   text [limit]                页面正文
-  shot out.jpg [--viewport]   截图（默认整屏高清）
+  shot [name.jpg] [--viewport] 截图到 BROWSERD_SHOTS 目录（默认整屏高清）
   resize <w> <h>              改视口
   wait <ms>                   等待
 
