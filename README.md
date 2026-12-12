@@ -89,6 +89,7 @@ bash scripts/uninstall.sh
 | 点画面 | 等于在网页上点一下 |
 | 上下划 | 滚动 |
 | `⌨` | 唤起软键盘往网页里打字（中文输入法可用，回车/退格也转发） |
+| `✓` | 「我完成了」：通知 Agent 继续，`browser_wait_human` 会立刻返回（不再靠猜 URL） |
 | 抽屉顶栏 `横` | 切换 4:3 横屏 ↔ 3:4 竖屏（即时生效，不重载） |
 | 抽屉顶栏 `1×` | 缩放循环 1× → 1.5× → 2×（视口等比放大、仍保持比例） |
 | 抽屉顶栏 `⤢` | 在新标签整页打开 |
@@ -111,7 +112,8 @@ bash scripts/uninstall.sh
 |---|---|
 | `browser_open` | 打开网址（非网址按搜索词处理），用户可同步查看 |
 | `browser_look` | URL/标题/视口 + 实时截图（图片直回会话，同时落盘） |
-| `browser_do` | `click` / `click_text` / `click_selector` / `type` / `key` / `scroll` / `eval` / `resize` |
+| `browser_snapshot` | 列出可交互元素（链接/按钮/输入框…），每个带稳定 `ref` 与中心坐标 |
+| `browser_do` | `click` / `click_text` / `click_selector` / **`click_ref`** / **`switch_tab`** / `type` / `key` / `scroll` / `eval` / `resize` |
 | `browser_read` | 结构化状态 + 正文文本 |
 | `browser_wait_human` | 交棒：等页面跳转（登录完成 / 验证码通过 / 扫码确认），超时返回 |
 
@@ -147,6 +149,43 @@ node daemon/bctl.cjs shot out.jpg
 | `BROWSERD_ALLOW_ORIGINS` | 空 | 额外允许的 Origin（逗号分隔），不要写 `*` |
 | `BROWSERD_SHOTS` | `$TMPDIR/browserd-shots` | 截图落盘目录（`browser_look` 用，自动保留最近 50 张） |
 
+## 交棒：信号优先，URL 兜底
+
+`browser_wait_human` 会同时盯两件事：
+
+1. 用户在面板里点 **`✓`**（WS 回传 `human_done`）→ 立刻返回，`via: "面板确认"`。
+2. 兜底：页面 URL / 标题变了 → 返回，`via: "url"`。
+
+扫码登录、滑块、短信验证码这类 **SPA 不换 URL** 的流程，从此不再干等到超时。
+
+## 精确点击：snapshot + ref
+
+`browser_snapshot` 遍历 `a/button/input/textarea/select/[role=button]/[role=link]`，
+过滤不可见与离屏元素，给每个元素打上 `data-dshbl-ref="<snapId>-<n>"`，返回：
+
+```json
+{"ref":"873b59-3","tag":"input","type":"text","text":"","x":165,"y":198,"disabled":false}
+```
+
+之后用 `browser_do{"action":"click_ref","ref":"873b59-3"}` 点击 —— 元素会先 `scrollIntoView` 再取中心点，
+比 `click_text` 的启发式可靠得多（`click_text` 仍保留作为兜底）。
+
+## 多标签与弹窗
+
+`window.open` 不再被改写成当前页导航。Chrome 自己创建的 popup 会保留 `opener` 关系
+（OAuth 回跳依赖它），daemon 只把**视图**切到新标签：
+
+- 弹窗出现 → 自动切换，`status.tab.active = "popup"`
+- 弹窗关闭（或 `browser_do switch_tab=close`）→ 自动切回主标签
+- 手动切换：`browser_do{"action":"switch_tab","tab":"primary|popup|close"}`
+
+目前接住**一个**弹窗；同时弹多个只跟第一个。
+
+## 性能
+
+- **帧背压**：上一帧还在解码时只保留最新帧，中间帧直接丢弃（`requestAnimationFrame` + 单帧槽），滚动长页面不再堆内存
+- **滚动合并**：`pointermove` 不再逐条发 CDP，按帧聚合后一次性 `mouseWheel`，120Hz 屏上不再发黏、不发热
+
 ## 安全模型
 
 `127.0.0.1` 在 Android 上由全设备共享，不是每个 App 一个网络命名空间。因此本插件按「本机也不默认信任」设计：
@@ -168,11 +207,12 @@ node daemon/bctl.cjs shot out.jpg
 ## 回归测试
 
 ```bash
-bash tests/smoke.sh          # 12 条，纯 HTTP 层，不需要 Chromium
+bash tests/smoke.sh          # 16 条：前 12 条纯 HTTP 层（不需要 Chromium），后 4 条需真实页面
 ```
 
 覆盖：`/health` 不泄漏、`/api/*` 无凭证 403、伪造 Origin 403、同源无 token 403、
-`javascript:` / `file://` 协议拒绝、`shot` 越界拒绝、面板 secret 注入、WS 无凭证拒绝 / 带 secret 101。
+`javascript:` / `file://` 协议拒绝、`shot` 越界拒绝、面板 secret 注入、WS 无凭证拒绝 / 带 secret 101、
+`snapshot` 元素清单、非法 `ref` 拒绝、`human_done` 信号、`tabs` 查询。
 
 ## 健壮性
 
@@ -188,7 +228,8 @@ bash tests/smoke.sh          # 12 条，纯 HTTP 层，不需要 Chromium
 - 有些站点（画廊、canvas 应用）在窄视口下需要配合 `1.5×/2×` 缩放
 - 精简环境（无系统 fontconfig）需要自备字体，否则 Chromium 会 `SkFontMgr_FontConfigInterface` abort
 - Chromium 以 `--no-sandbox` 运行（root/容器内的必要妥协）；被访问页面本身仍是任意来源，请当作不可信内容对待
-- 依赖 `window.open` 的 OAuth popup 登录目前不可用：新窗口请求会被改成当前页导航
+- 同时只跟随**一个** popup；多弹窗场景只接第一个
+- 弹窗内的 `window.opener` 回传依赖 Chrome 原生的窗口关系，若站点使用 `noopener` 特性则与普通标签一致
 
 ## License
 

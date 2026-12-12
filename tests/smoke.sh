@@ -104,6 +104,28 @@ else
   bad "12 未能从面板页提取 secret"
 fi
 
+# ---- 以下用例需要真实 Chromium（没有浏览器时自动跳过） ----
+TARGET="$(body GET /api/state -H "authorization: Bearer ${TOKEN}" 2>/dev/null | sed -n 's/.*"targetId":\([^,]*\).*/\1/p')"
+if [ -z "$TARGET" ] || [ "$TARGET" = "null" ]; then
+  echo "  SKIP  13-16（当前没有可用页面）"
+else
+  b="$(body POST /api/cmd -H 'content-type: application/json' -H "authorization: Bearer ${TOKEN}" -d '{"cmd":"snapshot","limit":5}')"
+  if printf '%s' "$b" | grep -q '"snapId"' && printf '%s' "$b" | grep -q '"elements"'; then
+    ok "13 snapshot 返回带 ref 的元素清单"
+  else bad "13 snapshot 失败" "$(printf '%s' "$b" | head -c 120)"; fi
+
+  b="$(body POST /api/cmd -H 'content-type: application/json' -H "authorization: Bearer ${TOKEN}" -d '{"cmd":"clickRef","ref":"no-such-ref"}')"
+  printf '%s' "$b" | grep -q '找不到 ref' && ok "14 clickRef 非法 ref → 拒绝" || bad "14 非法 ref 未被拒绝" "$(printf '%s' "$b" | head -c 100)"
+
+  before="$(body POST /api/cmd -H 'content-type: application/json' -H "authorization: Bearer ${TOKEN}" -d '{"cmd":"status"}' | sed -n 's/.*"humanDoneAt":\([0-9]*\).*/\1/p')"
+  body POST /api/cmd -H 'content-type: application/json' -H "authorization: Bearer ${TOKEN}" -d '{"cmd":"human_done"}' >/dev/null
+  after="$(body POST /api/cmd -H 'content-type: application/json' -H "authorization: Bearer ${TOKEN}" -d '{"cmd":"status"}' | sed -n 's/.*"humanDoneAt":\([0-9]*\).*/\1/p')"
+  [ "${after:-0}" -gt "${before:-0}" ] && ok "15 human_done 写入信号" || bad "15 human_done 未生效" "before=$before after=$after"
+
+  b="$(body POST /api/cmd -H 'content-type: application/json' -H "authorization: Bearer ${TOKEN}" -d '{"cmd":"tabs"}')"
+  printf '%s' "$b" | grep -q '"active"' && ok "16 tabs 返回当前标签" || bad "16 tabs 失败" "$(printf '%s' "$b" | head -c 100)"
+fi
+
 echo
 echo "== 结果：PASS ${pass} / FAIL ${fail} =="
 [ "$fail" -eq 0 ] || exit 1

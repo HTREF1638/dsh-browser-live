@@ -226,6 +226,8 @@ const state = {
   loading: false,
   lastError: null,
   lastDialog: null,
+  humanDoneAt: 0,
+  tabRole: 'primary',
   lastUrl: null,
   startedAt: Date.now(),
 };
@@ -342,41 +344,123 @@ async function pageTarget() {
   return JSON.parse(r2.body || '[]').find((t) => t.type === 'page');
 }
 
+/* ---------------------------------------------------------- 标签与弹窗 */
+/* Chrome 自己创建的 popup 会保留 opener 关系（OAuth 回调依赖它），所以我们不去拦 window.open，
+   只把「视图」切到新标签上；popup 关闭后自动切回原页。 */
+const tabs = { primary: null, popup: null };
+let popupWatcher = null;
+
+function stopScreencast(entry) {
+  if (!entry || !entry.cdp || entry.cdp.closed) return;
+  entry.cdp.send('Page.stopScreencast', {}).catch(() => {});
+}
+
+function bindTarget(target, role) {
+  return (async () => {
+    const cdp = await new CDP(target.webSocketDebuggerUrl).ready;
+    const entry = { targetId: target.id, cdp, role, url: target.url || '' };
+
+    cdp.on('Page.screencastFrame', (p) => {
+      if (state.cdp === cdp) {
+        state.frame = Buffer.from(p.data, 'base64');
+        state.frameSeq++;
+        state.frameAt = Date.now();
+        broadcastFrame(state.frame);
+      }
+      cdp.send('Page.screencastFrameAck', { sessionId: p.sessionId }).catch(() => {});
+    });
+    cdp.on('Page.frameNavigated', (p) => {
+      if (!p.frame || p.frame.parentId) return;
+      entry.url = p.frame.url;
+      if (state.cdp === cdp) { state.url = p.frame.url; broadcastMeta(); }
+    });
+    cdp.on('Page.loadEventFired', () => {
+      if (state.cdp !== cdp) return;
+      state.loading = false;
+      broadcastMeta();
+    });
+    cdp.on('Page.windowOpen', (p) => {
+      if (role !== 'popup') openPopup(p || {});
+    });
+    cdp.on('Page.javascriptDialogOpening', (p) => {
+      state.lastDialog = { type: p.type, message: String(p.message || '').slice(0, 300), at: Date.now() };
+      LOG('dialog:', p.type, p.message);
+      cdp.send('Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
+    });
+
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Page.setLifecycleEventsEnabled', { enabled: true }).catch(() => {});
+    return entry;
+  })();
+}
+
+async function switchTo(entry) {
+  if (!entry || !entry.cdp || entry.cdp.closed) throw new Error('标签不可用');
+  const prev = state.cdp;
+  state.cdp = entry.cdp;
+  state.targetId = entry.targetId;
+  state.tabRole = entry.role;
+  if (prev && prev !== entry.cdp) stopScreencast({ cdp: prev });
+  await applyViewport(state.vw, state.vh, state.dpr);
+  await entry.cdp.send('Page.startScreencast', {
+    format: 'jpeg', quality: CFG.quality, maxWidth: 0, maxHeight: 0, everyNthFrame: 1,
+  }).catch(() => {});
+  await refreshMeta().catch(() => {});
+  await seedFrame();
+  broadcastMeta();
+  LOG('切换视图 →', entry.role, entry.targetId);
+  return entry;
+}
+
+/** 页面自己开了新窗口：Chrome 已经建好 target，这里只负责接住并切过去 */
+async function openPopup(info) {
+  if (tabs.popup) return;
+  LOG('window.open 被调用：', JSON.stringify({ url: String(info.url || '').slice(0, 120), name: info.windowName || '' }));
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    try {
+      const list = JSON.parse((await get(`http://127.0.0.1:${CFG.cdpPort}/json/list`)).body || '[]');
+      const cand = list.find((t) => t.type === 'page' && t.id !== tabs.primary.targetId && !String(t.url || '').startsWith('devtools://'));
+      if (cand) {
+        const entry = await bindTarget(cand, 'popup');
+        tabs.popup = entry;
+        await switchTo(entry);
+        startPopupWatcher();
+        return entry;
+      }
+    } catch { /* 下一轮 */ }
+    await sleep(250);
+  }
+  LOG('window.open：没有等到新标签，保持当前页');
+  return null;
+}
+
+function startPopupWatcher() {
+  if (popupWatcher) return;
+  popupWatcher = setInterval(async () => {
+    if (!tabs.popup) { clearInterval(popupWatcher); popupWatcher = null; return; }
+    try {
+      const list = JSON.parse((await get(`http://127.0.0.1:${CFG.cdpPort}/json/list`)).body || '[]');
+      const still = list.some((t) => t.id === tabs.popup.targetId);
+      if (!still) {
+        LOG('popup 已关闭，切回主标签');
+        const dead = tabs.popup;
+        tabs.popup = null;
+        try { dead.cdp.close(); } catch { /* ignore */ }
+        await switchTo(tabs.primary);
+      }
+    } catch { /* 忽略单次失败 */ }
+  }, 1000);
+  popupWatcher.unref?.();
+}
+
 async function attach() {
   const target = await pageTarget();
   if (!target) throw new Error('没有可用的页面 target');
-  state.targetId = target.id;
-  const cdp = await new CDP(target.webSocketDebuggerUrl).ready;
-  state.cdp = cdp;
-
-  cdp.on('Page.screencastFrame', (p) => {
-    state.frame = Buffer.from(p.data, 'base64');
-    state.frameSeq++;
-    state.frameAt = Date.now();
-    broadcastFrame(state.frame);
-    cdp.send('Page.screencastFrameAck', { sessionId: p.sessionId }).catch(() => {});
-  });
-  cdp.on('Page.frameNavigated', (p) => {
-    if (p.frame && !p.frame.parentId) { state.url = p.frame.url; broadcastMeta(); }
-  });
-  cdp.on('Page.loadEventFired', () => { state.loading = false; broadcastMeta(); });
-  cdp.on('Page.windowOpen', (p) => {
-    if (p && p.url) { LOG('window.open → 当前页打开', p.url); nav(p.url).catch(() => {}); }
-  });
-  cdp.on('Page.javascriptDialogOpening', (p) => {
-    state.lastDialog = { type: p.type, message: String(p.message || '').slice(0, 300), at: Date.now() };
-    LOG('dialog:', p.type, p.message);
-    cdp.send('Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
-  });
-
-  await cdp.send('Page.enable');
-  await cdp.send('Runtime.enable');
-  await cdp.send('Page.setLifecycleEventsEnabled', { enabled: true }).catch(() => {});
-  await applyViewport(state.vw, state.vh, state.dpr);
-  await cdp.send('Page.startScreencast', {
-    format: 'jpeg', quality: CFG.quality, maxWidth: 0, maxHeight: 0, everyNthFrame: 1,
-  });
-  await seedFrame();
+  const entry = await bindTarget(target, 'primary');
+  tabs.primary = entry;
+  await switchTo(entry);
   LOG('已接管页面', target.id);
 }
 
@@ -543,6 +627,53 @@ async function scrollBy(dy) {
   });
 }
 
+/** 生成可交互元素清单（带稳定 ref），供 Agent 按 ref 精确点击 */
+async function snapshot(limit = 120) {
+  const snapId = crypto.randomBytes(3).toString('hex');
+  const list = await evaluate(`(() => {
+    const sel = 'a,button,input,textarea,select,[role=button],[role=link],[contenteditable="true"]';
+    const out = [];
+    let i = 0;
+    for (const el of document.querySelectorAll(sel)) {
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      if (r.bottom < -2000 || r.top > (window.innerHeight + 4000)) continue;
+      const st = getComputedStyle(el);
+      if (st.visibility === 'hidden' || st.display === 'none' || st.opacity === '0') continue;
+      const ref = '${snapId}-' + (++i);
+      el.setAttribute('data-dshbl-ref', ref);
+      out.push({
+        ref,
+        tag: el.tagName.toLowerCase(),
+        type: el.type || null,
+        text: (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '')
+                .replace(/\\s+/g, ' ').trim().slice(0, 80),
+        x: Math.round(r.left + r.width / 2),
+        y: Math.round(r.top + r.height / 2),
+        disabled: !!el.disabled,
+      });
+      if (out.length >= ${limit}) break;
+    }
+    return out;
+  })()`);
+  return { snapId, count: list.length, elements: list };
+}
+
+async function clickRef(ref) {
+  if (!ref) throw new Error('缺少 ref');
+  const info = await evaluate(`(() => {
+    const el = document.querySelector('[data-dshbl-ref="${String(ref).replace(/"/g, '')}"]');
+    if (!el) return null;
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, tag: el.tagName.toLowerCase(),
+             text: (el.innerText || el.value || '').replace(/\\s+/g, ' ').trim().slice(0, 60) };
+  })()`);
+  if (!info) throw new Error(`找不到 ref：${ref}（页面可能已变化，重新 snapshot 一次）`);
+  await click(info.x, info.y);
+  return info;
+}
+
 async function pageText(limit = 8000) {
   return evaluate(`document.body ? document.body.innerText.slice(0, ${limit}) : ''`);
 }
@@ -653,6 +784,33 @@ async function handleCmd(body) {
       }
       return { base64: buf.toString('base64'), bytes: buf.length, vw: state.vw, vh: state.vh, dpr: state.dpr };
     }
+    case 'snapshot': return snapshot(Number(body.limit || 120));
+    case 'clickRef': return clickRef(body.ref);
+    case 'human_done': state.humanDoneAt = Date.now(); broadcastMeta(); return { at: state.humanDoneAt };
+    case 'tabs': return {
+      active: state.tabRole,
+      primary: tabs.primary ? { id: tabs.primary.targetId, url: tabs.primary.url } : null,
+      popup: tabs.popup ? { id: tabs.popup.targetId, url: tabs.popup.url } : null,
+    };
+    case 'tab': {
+      const where = String(body.to || 'primary');
+      if (where === 'primary') {
+        if (!tabs.primary) throw new Error('没有主标签');
+        await switchTo(tabs.primary);
+        return { active: 'primary', url: state.url };
+      }
+      if (where === 'popup') {
+        if (!tabs.popup) throw new Error('当前没有弹窗标签');
+        await switchTo(tabs.popup);
+        return { active: 'popup', url: state.url };
+      }
+      if (where === 'close') {
+        if (!tabs.popup) throw new Error('当前没有弹窗标签');
+        try { await tabs.popup.cdp.send('Page.close', {}); } catch { /* ignore */ }
+        return { closing: tabs.popup.targetId };
+      }
+      throw new Error(`未知目标：${where}`);
+    }
     case 'status': return status();
     case 'ping': return { pong: true };
     default: throw new Error(`未知指令：${cmd}`);
@@ -667,6 +825,8 @@ function status() {
     clients: clients.size, chromePid: state.chromePid, targetId: state.targetId,
     uptimeS: Math.round((Date.now() - state.startedAt) / 1000), lastError: state.lastError,
     lastDialog: state.lastDialog || null,
+    humanDoneAt: state.humanDoneAt || 0,
+    tab: { active: state.tabRole, hasPopup: !!tabs.popup },
     auth: { api: !!API_TOKEN, allowEval: CFG.allowEval, allowFile: CFG.allowFile },
     viewUrl: `http://127.0.0.1:${CFG.port}/`,
   };
@@ -751,6 +911,7 @@ wss.on('connection', (ws) => {
         case 'back': await evaluate('history.back()'); break;
         case 'forward': await evaluate('history.forward()'); break;
         case 'reload': await state.cdp.send('Page.reload', {}); break;
+        case 'human': state.humanDoneAt = Date.now(); broadcastMeta(); LOG('用户点击「我完成了」'); break;
         case 'resize': {
           // 只有最新连接的面板能改视口，避免旧页面（含僵尸连接）抢尺寸
           if (connSeq.get(ws) === lastConnSeq) await applyViewport(m.w, m.h, m.dpr || 2);

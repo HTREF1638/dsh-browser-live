@@ -128,6 +128,30 @@ function num(v, name) {
         console.log(typeof v === 'string' ? v : JSON.stringify(v, null, 2));
         break;
       }
+      case 'snapshot': {
+        const r = await call({ cmd: 'snapshot', limit: num(rest[0] || 120, 'limit') });
+        console.log(`snapId=${r.snapId} 共 ${r.count} 个可交互元素`);
+        for (const e of r.elements) {
+          console.log(`  ${e.ref.padEnd(10)} ${e.tag.padEnd(7)} ${String(e.type || '').padEnd(8)} ${e.text.slice(0, 48)}`);
+        }
+        break;
+      }
+      case 'click-ref': case 'clickRef': {
+        console.log(JSON.stringify(await call({ cmd: 'clickRef', ref: rest[0] })));
+        break;
+      }
+      case 'done': case 'human-done': {
+        console.log(JSON.stringify(await call({ cmd: 'human_done' })));
+        break;
+      }
+      case 'tabs': {
+        console.log(JSON.stringify(await call({ cmd: 'tabs' }), null, 2));
+        break;
+      }
+      case 'tab': {
+        console.log(JSON.stringify(await call({ cmd: 'tab', to: rest[0] || 'primary' })));
+        break;
+      }
       case 'text': {
         const r = await call({ cmd: 'text', limit: num(rest[0] || 8000, 'limit') });
         console.log(r.text);
@@ -168,6 +192,10 @@ function num(v, name) {
   key Enter|Backspace|...     特殊键
   scroll <dy>                 滚动，正数向下
   eval "<JS>"                 执行 JS 并返回值
+  snapshot [limit]            列出可交互元素（带 ref）
+  click-ref <ref>             按 ref 点击
+  done                        标记「我完成了」（通知 Agent）
+  tabs | tab <primary|popup|close>  多标签
   text [limit]                页面正文
   shot [name.jpg] [--viewport] 截图到 BROWSERD_SHOTS 目录（默认整屏高清）
   resize <w> <h>              改视口
